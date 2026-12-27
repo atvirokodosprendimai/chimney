@@ -157,15 +157,15 @@ to table.beerpub.dev; leave them empty to send nothing there.
 
 ## Images
 
-Third-party images are pinned by digest (the version in a comment), read from
-the registries on 2026-12-27:
+Third-party images are pinned by digest where they are used; Renovate keeps the
+first three current and merges a new build once the checks pass:
 
-| Image | Version | Digest |
-|-------|---------|--------|
-| `caddy:2-alpine` | Caddy 2.11.9 | `sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0` |
-| `docker.dragonflydb.io/dragonflydb/dragonfly` | v2.2.1 | `sha256:5fb33b152ccf54d304e1914cb6b94e0a18f06a70140762f50ed51a63de49c858` |
-| `alpine:3.19` (Dockerfile.multiarch, certs stage) | 3.19 | `sha256:6baf43584bcb78f2e5847d1de515f23499913ac9f12bdf834811a3145eb11ca1` |
-| `busybox:musl` (Dockerfile.multiarch, runtime) | musl | `sha256:d08c8fa1bd2ff48a2e28bab531d5076edf66eed42730a526557206210ebe529c` |
+| Image | Used in |
+|-------|---------|
+| `caddy:2-alpine` | `compose.yml`, front door |
+| `alpine:3` | `Dockerfile.multiarch`, only its root certificates are taken |
+| `busybox:musl` | `Dockerfile.multiarch`, runtime |
+| `docker.dragonflydb.io/dragonflydb/dragonfly` | `compose.yml`, cache; updated by hand |
 
 The app image is deployed by the exact `sha-<commit>` tag of the build, never
 `:latest`. `compose.yml` names `sha-ca530490` (the current build) as the base
