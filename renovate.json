@@ -4,6 +4,10 @@
   "extends": [
     "security:only-security-updates"
   ],
+  "dependencyDashboard": {
+    "enabled": true,
+    "autoclose": true
+  },
   "postUpdateOptions": [
     "gomodTidy"
   ],
