@@ -88,6 +88,38 @@ jobs:
             "$CADDY" \
             caddy validate --config /etc/caddy/Caddyfile
 
+  image-check:
+    name: Image builds and answers
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod # its toolchain line
+          cache: true
+
+      # A base image update merges itself, so it has to prove itself here.
+      - name: Build the image, start it, ask it
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o deploy/chimney-amd64 .
+          cp -r docs deploy/docs
+          docker build --build-arg TARGETARCH=amd64 -f deploy/Dockerfile.multiarch -t chimney:check deploy
+          CERTS=$(docker run --rm --entrypoint grep chimney:check -c 'BEGIN CERTIFICATE' /etc/ssl/certs/ca-certificates.crt)
+          echo "root certificates: $CERTS"
+          [ "$CERTS" -ge 100 ]
+          docker run -d --name check -p 127.0.0.1:8080:8080 chimney:check
+          for _ in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8080/healthz; then exit 0; fi
+            sleep 1
+          done
+          docker logs check
+          exit 1
+
   build-push:
     name: Build and push chimney image
     needs: [test, validate-caddyfiles]
