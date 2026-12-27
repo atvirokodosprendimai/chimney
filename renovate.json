@@ -1,0 +1,56 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Security fixes only. They merge themselves once every check on the pull request has passed; the merge builds and deploys.",
+  "extends": [
+    "security:only-security-updates"
+  ],
+  "postUpdateOptions": [
+    "gomodTidy"
+  ],
+  "platformAutomerge": false,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "labels": [
+      "security"
+    ],
+    "automerge": true
+  },
+  "packageRules": [
+    {
+      "description": "Go itself: patch releases carry the fixes for its standard library, which no vulnerability feed here covers",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchDepTypes": [
+        "toolchain"
+      ],
+      "matchUpdateTypes": [
+        "patch"
+      ],
+      "enabled": true,
+      "automerge": true,
+      "labels": [
+        "security"
+      ]
+    },
+    {
+      "description": "The web server and the base images: new builds of the same pinned tag",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "caddy",
+        "alpine",
+        "busybox"
+      ],
+      "matchUpdateTypes": [
+        "digest"
+      ],
+      "enabled": true,
+      "automerge": true,
+      "labels": [
+        "security"
+      ]
+    }
+  ]
+}
