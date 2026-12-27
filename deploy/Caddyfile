@@ -1,0 +1,56 @@
+# Caddy config for the single chimney server (chimney-nbg1).
+#
+# Caddy is the public front door: automatic HTTPS for chimney.beerpub.dev,
+# HTTP redirected to HTTPS, and a reverse proxy to the live blue/green slot.
+#
+# Blue/green: upstream.conf holds a single line, e.g.
+#   reverse_proxy localhost:8081
+# or
+#   reverse_proxy localhost:8082
+# bluegreen.sh rewrites it and reloads Caddy through the admin API, which is
+# bound to localhost only.
+#
+# upstream.conf is bind-mounted from the host. Keep the global options block
+# before the sites (Caddy refuses a global block that comes after one).
+#
+# Before the DNS address moves to chimney-nbg1 Caddy cannot get a certificate
+# for the name. The :80 site answers /healthz without a redirect so the new
+# front door can be proven first (see deploy/README.md); every other request
+# on :80 is redirected to HTTPS.
+
+{
+    admin localhost:2019
+}
+
+chimney.beerpub.dev {
+    encode gzip
+
+    log {
+        output stderr
+        format console
+        level INFO
+    }
+
+    tls {
+        protocols tls1.2 tls1.3
+    }
+
+    import /etc/caddy/upstream.conf
+
+    header {
+        X-Served-By {system.hostname}
+        -Server
+    }
+}
+
+# Plain HTTP: /healthz is proxied to the live slot with no redirect (this is
+# how the front door is proven before DNS moves); everything else goes to HTTPS.
+http://chimney.beerpub.dev {
+    handle /healthz {
+        import /etc/caddy/upstream.conf
+    }
+
+    handle {
+        redir https://{host}{uri} permanent
+    }
+}

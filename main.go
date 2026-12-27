@@ -85,12 +85,21 @@ var (
 	memCache   = make(map[string]*memEntry)
 	memCacheMu sync.RWMutex
 
-	githubToken string
-	repo        string
-	org         string
+	githubToken  string
+	repo         string
+	org          string
 	reposExclude map[string]bool
 
+	// githubRefusedAt is when GitHub last answered 401 to a request carrying githubToken
+	// (Unix nanoseconds, 0 when it has not). Until tokenRetryAfter has passed, requests go
+	// without the token, so public repositories keep working at the unauthenticated limit.
+	githubRefusedAt atomic.Int64
+
 	httpClient = &http.Client{Timeout: clientTimeout}
+
+	// apiBase is the GitHub API base URL. A var (not a const) so tests can
+	// point it at an httptest server.
+	apiBase = githubAPI
 
 	rdb           *redis.Client
 	useRedis      atomic.Bool // true once Dragonfly is connected; set from background goroutine
@@ -103,9 +112,9 @@ var (
 	panicsTotal atomic.Int64 // promoted to OTEL counter in Phase 3
 
 	// Org repo discovery state
-	discoveredRepos    []discoveredRepo
-	discoveredRepoSet  map[string]bool // O(1) lookup by full_name
-	discoveredReposMu  sync.RWMutex
+	discoveredRepos   []discoveredRepo
+	discoveredRepoSet map[string]bool // O(1) lookup by full_name
+	discoveredReposMu sync.RWMutex
 )
 
 // discoveredRepo holds metadata for a repo discovered via the GitHub org API.
@@ -474,6 +483,7 @@ func handleHealthz(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]interface{}{
 		"status": "ok",
 		"repo":   repo,
+		"github": githubHealth(),
 	}
 
 	// Report Dragonfly status
@@ -522,6 +532,88 @@ func handleHealthz(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// --- GitHub request helper ---
+
+// tokenRetryAfter is how long a refused token is left out before it is tried again: one
+// stray 401 must not cost the higher limit until the next restart.
+const tokenRetryAfter = 10 * time.Minute
+
+func tokenOnHold() bool {
+	at := githubRefusedAt.Load()
+	return at != 0 && time.Since(time.Unix(0, at)) < tokenRetryAfter
+}
+
+// githubHealth reports the GitHub credentials state for /healthz:
+// "ok" when the token is configured (or none is configured), "unauthorized"
+// when GitHub refused the token with 401.
+func githubHealth() string {
+	if githubRefusedAt.Load() != 0 {
+		return "unauthorized"
+	}
+	return "ok"
+}
+
+// newGitHubRequest builds a GET request for url. The token is attached only
+// when one is configured and GitHub has not refused it (tokenOnHold).
+// etag, when non-empty, is sent as If-None-Match for a conditional request.
+func newGitHubRequest(ctx context.Context, url, userAgent, etag string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", userAgent)
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
+	if githubToken != "" && !tokenOnHold() {
+		req.Header.Set("Authorization", "Bearer "+githubToken)
+	}
+	return req, nil
+}
+
+// doGitHub sends a GET to url, authenticating with githubToken when configured.
+// If GitHub answers 401 to a request that carried the token, the token is
+// marked unauthorized (reported on /healthz as "github":"unauthorized") and
+// the request is retried once without it, so public repositories keep working
+// at the 60 req/hr unauthenticated limit. A 401 without a token is returned
+// as-is (no token was refused). While the flag is set the token is not sent,
+// until tokenRetryAfter has passed and it is tried again.
+func doGitHub(ctx context.Context, url, userAgent string) (*http.Response, error) {
+	return doGitHubWithETag(ctx, url, userAgent, "")
+}
+
+// doGitHubWithETag is doGitHub with an optional If-None-Match header.
+//
+// On a 401 to an unauthenticated request the token is left alone: no
+// Authorization header was sent, so GitHub did not refuse a token.
+func doGitHubWithETag(ctx context.Context, url, userAgent, etag string) (*http.Response, error) {
+	req, err := newGitHubRequest(ctx, url, userAgent, etag)
+	if err != nil {
+		return nil, err
+	}
+	sentToken := req.Header.Get("Authorization") != ""
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if sentToken && resp.StatusCode == http.StatusUnauthorized {
+		githubRefusedAt.Store(time.Now().UnixNano())
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBody))
+		resp.Body.Close()
+		slog.WarnContext(ctx, "GitHub refused GITHUB_TOKEN (401) — retrying without token", "url", url)
+		retry, err := newGitHubRequest(ctx, url, userAgent, etag)
+		if err != nil {
+			return nil, err
+		}
+		return httpClient.Do(retry)
+	}
+	if sentToken && resp.StatusCode != http.StatusUnauthorized {
+		githubRefusedAt.Store(0)
+	}
+	return resp, nil
+}
+
 // resolveGitHubURL determines the target GitHub API URL from the proxy path.
 // In org mode, paths like /api/github/{owner}/{repo}/pulls are allowed for any
 // discovered repo. In single-repo mode, the configured -repo is always used.
@@ -533,7 +625,8 @@ func resolveGitHubURL(path string) (ghURL, cacheKey string, ok bool) {
 	}
 
 	// Reject path traversal attempts to prevent SSRF
-	if strings.Contains(ghPath, "..") {
+	// (r.URL.Path is already decoded once: a "%" left in it is a second encoding)
+	if strings.Contains(ghPath, "..") || strings.Contains(ghPath, "%") {
 		return "", "", false
 	}
 
@@ -548,13 +641,13 @@ func resolveGitHubURL(path string) (ghURL, cacheKey string, ok bool) {
 				if len(parts) == 3 {
 					remainder = "/" + parts[2]
 				}
-				return fmt.Sprintf("%s/repos/%s%s", githubAPI, candidate, remainder), ghPath, true
+				return fmt.Sprintf("%s/repos/%s%s", apiBase, candidate, remainder), ghPath, true
 			}
 		}
 	}
 
 	// Fallback: use configured repo
-	return fmt.Sprintf("%s/repos/%s%s", githubAPI, repo, ghPath), ghPath, true
+	return fmt.Sprintf("%s/repos/%s%s", apiBase, repo, ghPath), ghPath, true
 }
 
 func handleGitHubProxy(w http.ResponseWriter, r *http.Request) {
@@ -640,23 +733,12 @@ func handleGitHubProxy(w http.ResponseWriter, r *http.Request) {
 	)
 	defer fetchSpan.End()
 
-	req, err := http.NewRequestWithContext(fetchCtx, "GET", ghURL, nil)
-	if err != nil {
-		fetchSpan.RecordError(err)
-		fetchSpan.SetStatus(codes.Error, "build request")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "chimney/1.0 (beerpub.dev)")
-	if githubToken != "" {
-		req.Header.Set("Authorization", "Bearer "+githubToken)
-	}
+	etag := ""
 	if conditional {
-		req.Header.Set("If-None-Match", entry.ETag)
+		etag = entry.ETag
 	}
 
-	resp, err := httpClient.Do(req)
+	resp, err := doGitHubWithETag(fetchCtx, ghURL, "chimney/1.0 (beerpub.dev)", etag)
 	if err != nil {
 		fetchSpan.RecordError(err)
 		fetchSpan.SetStatus(codes.Error, "github fetch")
@@ -682,9 +764,10 @@ func handleGitHubProxy(w http.ResponseWriter, r *http.Request) {
 	// 304 — serve cached
 	if notModified && found {
 		// Refresh TTL in Dragonfly without re-fetching body
-		entry.FetchedAt = time.Now()
-		cacheSet(ctx, cacheKey, entry, maxAge)
-		writeResponse(ctx, w, entry)
+		fresh := *entry // the cached entry is shared with other requests
+		fresh.FetchedAt = time.Now()
+		cacheSet(ctx, cacheKey, &fresh, maxAge)
+		writeResponse(ctx, w, &fresh)
 		return
 	}
 
@@ -712,7 +795,10 @@ func handleGitHubProxy(w http.ResponseWriter, r *http.Request) {
 		FetchedAt:  time.Now(),
 	}
 
-	cacheSet(ctx, cacheKey, newEntry, maxAge)
+	// A refusal or an error of GitHub's must not replace the last good answer.
+	if resp.StatusCode/100 == 2 || !found || entry.StatusCode/100 != 2 {
+		cacheSet(ctx, cacheKey, newEntry, maxAge)
+	}
 	writeResponse(ctx, w, newEntry)
 }
 
@@ -805,17 +891,8 @@ func handlePipelineSummary(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ghGet := func(path string, target interface{}) error {
-		url := fmt.Sprintf("%s/repos/%s%s", githubAPI, repo, path)
-		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-		if err != nil {
-			return fmt.Errorf("build request: %w", err)
-		}
-		req.Header.Set("Accept", "application/vnd.github+json")
-		req.Header.Set("User-Agent", "chimney/1.0 (cloudroof.eu)")
-		if githubToken != "" {
-			req.Header.Set("Authorization", "Bearer "+githubToken)
-		}
-		resp, err := httpClient.Do(req)
+		url := fmt.Sprintf("%s/repos/%s%s", apiBase, repo, path)
+		resp, err := doGitHub(ctx, url, "chimney/1.0 (cloudroof.eu)")
 		if err != nil {
 			return fmt.Errorf("fetch %s: %w", path, err)
 		}
@@ -959,19 +1036,8 @@ func discoverRepos(orgName string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	url := fmt.Sprintf("%s/orgs/%s/repos?type=public&per_page=100&sort=updated", githubAPI, orgName)
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		slog.Error("repo discovery: build request", "error", err)
-		return
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "chimney/1.0 (cloudroof.eu)")
-	if githubToken != "" {
-		req.Header.Set("Authorization", "Bearer "+githubToken)
-	}
-
-	resp, err := httpClient.Do(req)
+	url := fmt.Sprintf("%s/orgs/%s/repos?type=public&per_page=100&sort=updated", apiBase, orgName)
+	resp, err := doGitHub(ctx, url, "chimney/1.0 (cloudroof.eu)")
 	if err != nil {
 		slog.Error("repo discovery: fetch", "error", err)
 		return

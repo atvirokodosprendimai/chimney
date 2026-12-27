@@ -7,8 +7,8 @@ name: Build and Push
 # The Nix flake at deploy/flake.nix provides the equivalent local build.
 #
 # Tags pushed:
-#   :sha-<SHORT_SHA>   — immutable, used by blue/green deploy workflow
-#   :latest            — floating, watched by watchtower on edge nodes
+#   :sha-<SHORT_SHA>   — immutable, deployed by the deploy workflow (never :latest)
+#   :latest            — floating tag for convenience only; nothing deploys it
 #   :v<SEMVER>         — on tagged releases
 #
 # Image: ghcr.io/atvirokodosprendimai/chimney
@@ -19,6 +19,7 @@ on:
     tags: ["v*.*.*"]
     paths:
       - "main.go"
+      - "main_test.go"
       - "deploy/**"
       - "docs/**"
       - "go.mod"
@@ -45,36 +46,46 @@ env:
   GO_VERSION: "1.25.x"
 
 jobs:
+  test:
+    name: Go tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Test
+        run: go test -race -count=1 ./...
+
   validate-caddyfiles:
-    name: Validate Caddyfiles
+    name: Validate Caddyfile
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Validate origin Caddyfile
+      - name: Validate Caddyfile
         run: |
-          # Create a stub upstream.conf — the real file is generated at deploy time
-          # by bluegreen.sh; caddy validate needs it to exist for the import directive.
+          # Create a stub upstream.conf — the real file is generated at deploy
+          # time by bluegreen.sh; caddy validate needs it to exist for the
+          # import directive. Same image as deploy/compose.yml (Caddy 2.11.9).
           printf 'reverse_proxy localhost:8081\n' > /tmp/upstream.conf
           docker run --rm \
-            -v "$PWD/deploy/Caddyfile.origin:/etc/caddy/Caddyfile:ro" \
+            -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" \
             -v "/tmp/upstream.conf:/etc/caddy/upstream.conf:ro" \
-            caddy:latest caddy validate --config /etc/caddy/Caddyfile
-
-      - name: Validate edge Caddyfile
-        run: |
-          # Env vars are substituted at runtime by Docker; use dummy IPs for validation.
-          docker run --rm \
-            -v "$PWD/deploy/Caddyfile.edge:/etc/caddy/Caddyfile:ro" \
-            -e ORIGIN_WG_IP_1=10.0.0.1 \
-            -e ORIGIN_WG_IP_2=10.0.0.2 \
-            caddy:latest caddy validate --config /etc/caddy/Caddyfile
+            caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 \
+            caddy validate --config /etc/caddy/Caddyfile
 
   build-push:
     name: Build and push chimney image
-    needs: validate-caddyfiles
+    needs: [test, validate-caddyfiles]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
