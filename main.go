@@ -90,11 +90,10 @@ var (
 	org          string
 	reposExclude map[string]bool
 
-	// githubUnauthorized is set when GitHub answers 401 to a request carrying
-	// githubToken. While set, requests are sent without the token so that
-	// public repositories keep working at the unauthenticated rate limit.
-	// It stays set until the process restarts with a working token.
-	githubUnauthorized atomic.Bool
+	// githubRefusedAt is when GitHub last answered 401 to a request carrying githubToken
+	// (Unix nanoseconds, 0 when it has not). Until tokenRetryAfter has passed, requests go
+	// without the token, so public repositories keep working at the unauthenticated limit.
+	githubRefusedAt atomic.Int64
 
 	httpClient = &http.Client{Timeout: clientTimeout}
 
@@ -535,18 +534,27 @@ func handleHealthz(w http.ResponseWriter, r *http.Request) {
 
 // --- GitHub request helper ---
 
+// tokenRetryAfter is how long a refused token is left out before it is tried again: one
+// stray 401 must not cost the higher limit until the next restart.
+const tokenRetryAfter = 10 * time.Minute
+
+func tokenOnHold() bool {
+	at := githubRefusedAt.Load()
+	return at != 0 && time.Since(time.Unix(0, at)) < tokenRetryAfter
+}
+
 // githubHealth reports the GitHub credentials state for /healthz:
 // "ok" when the token is configured (or none is configured), "unauthorized"
 // when GitHub refused the token with 401.
 func githubHealth() string {
-	if githubUnauthorized.Load() {
+	if githubRefusedAt.Load() != 0 {
 		return "unauthorized"
 	}
 	return "ok"
 }
 
 // newGitHubRequest builds a GET request for url. The token is attached only
-// when one is configured and GitHub has not refused it (githubUnauthorized).
+// when one is configured and GitHub has not refused it (tokenOnHold).
 // etag, when non-empty, is sent as If-None-Match for a conditional request.
 func newGitHubRequest(ctx context.Context, url, userAgent, etag string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
@@ -558,7 +566,7 @@ func newGitHubRequest(ctx context.Context, url, userAgent, etag string) (*http.R
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
-	if githubToken != "" && !githubUnauthorized.Load() {
+	if githubToken != "" && !tokenOnHold() {
 		req.Header.Set("Authorization", "Bearer "+githubToken)
 	}
 	return req, nil
@@ -570,7 +578,7 @@ func newGitHubRequest(ctx context.Context, url, userAgent, etag string) (*http.R
 // the request is retried once without it, so public repositories keep working
 // at the 60 req/hr unauthenticated limit. A 401 without a token is returned
 // as-is (no token was refused). While the flag is set the token is not sent,
-// so it stays set until the process restarts with a working token.
+// until tokenRetryAfter has passed and it is tried again.
 func doGitHub(ctx context.Context, url, userAgent string) (*http.Response, error) {
 	return doGitHubWithETag(ctx, url, userAgent, "")
 }
@@ -590,7 +598,7 @@ func doGitHubWithETag(ctx context.Context, url, userAgent, etag string) (*http.R
 		return nil, err
 	}
 	if sentToken && resp.StatusCode == http.StatusUnauthorized {
-		githubUnauthorized.Store(true)
+		githubRefusedAt.Store(time.Now().UnixNano())
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBody))
 		resp.Body.Close()
 		slog.WarnContext(ctx, "GitHub refused GITHUB_TOKEN (401) — retrying without token", "url", url)
@@ -601,7 +609,7 @@ func doGitHubWithETag(ctx context.Context, url, userAgent, etag string) (*http.R
 		return httpClient.Do(retry)
 	}
 	if sentToken && resp.StatusCode != http.StatusUnauthorized {
-		githubUnauthorized.Store(false)
+		githubRefusedAt.Store(0)
 	}
 	return resp, nil
 }
@@ -617,7 +625,8 @@ func resolveGitHubURL(path string) (ghURL, cacheKey string, ok bool) {
 	}
 
 	// Reject path traversal attempts to prevent SSRF
-	if strings.Contains(ghPath, "..") {
+	// (r.URL.Path is already decoded once: a "%" left in it is a second encoding)
+	if strings.Contains(ghPath, "..") || strings.Contains(ghPath, "%") {
 		return "", "", false
 	}
 
@@ -755,9 +764,10 @@ func handleGitHubProxy(w http.ResponseWriter, r *http.Request) {
 	// 304 — serve cached
 	if notModified && found {
 		// Refresh TTL in Dragonfly without re-fetching body
-		entry.FetchedAt = time.Now()
-		cacheSet(ctx, cacheKey, entry, maxAge)
-		writeResponse(ctx, w, entry)
+		fresh := *entry // the cached entry is shared with other requests
+		fresh.FetchedAt = time.Now()
+		cacheSet(ctx, cacheKey, &fresh, maxAge)
+		writeResponse(ctx, w, &fresh)
 		return
 	}
 
@@ -785,7 +795,10 @@ func handleGitHubProxy(w http.ResponseWriter, r *http.Request) {
 		FetchedAt:  time.Now(),
 	}
 
-	cacheSet(ctx, cacheKey, newEntry, maxAge)
+	// A refusal or an error of GitHub's must not replace the last good answer.
+	if resp.StatusCode/100 == 2 || !found || entry.StatusCode/100 != 2 {
+		cacheSet(ctx, cacheKey, newEntry, maxAge)
+	}
 	writeResponse(ctx, w, newEntry)
 }
 

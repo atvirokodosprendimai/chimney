@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // newUpstream starts a fake GitHub API. Every request is recorded through the
@@ -30,7 +31,7 @@ func resetGitHub(t *testing.T, base, token string) {
 	apiBase = base
 	githubToken = token
 	repo = defaultRepo
-	githubUnauthorized.Store(false)
+	githubRefusedAt.Store(0)
 	memCacheMu.Lock()
 	memCache = make(map[string]*memEntry)
 	memCacheMu.Unlock()
@@ -156,7 +157,7 @@ func TestUnauthorizedStateKeepsServingWithoutToken(t *testing.T) {
 		_, _ = w.Write([]byte(`[]`))
 	})
 	resetGitHub(t, srv.URL, "bad-token")
-	githubUnauthorized.Store(true)
+	githubRefusedAt.Store(time.Now().UnixNano())
 
 	rec := httptest.NewRecorder()
 	handleGitHubProxy(rec, httptest.NewRequest(http.MethodGet, "/api/github/pulls", nil))
@@ -261,5 +262,33 @@ func TestDiscoverReposFallsBackOnRefusedToken(t *testing.T) {
 	}
 	if _, body := healthz(t); body["github"] != "unauthorized" {
 		t.Fatalf("/healthz github = %v, want unauthorized", body["github"])
+	}
+}
+
+func TestResolveGitHubURLRejectsEncodedDots(t *testing.T) {
+	for _, p := range []string{"/api/github/%2e%2e/%2e%2e/user", "/api/github/../user", "/api/github/pulls%2f.."} {
+		if u, _, ok := resolveGitHubURL(p); ok {
+			t.Errorf("%s accepted as %s", p, u)
+		}
+	}
+	if _, _, ok := resolveGitHubURL("/api/github/pulls"); !ok {
+		t.Error("a plain path was refused")
+	}
+}
+
+func TestRefusedTokenIsTriedAgainLater(t *testing.T) {
+	old := githubToken
+	githubToken = "t"
+	defer func() { githubToken = old; githubRefusedAt.Store(0) }()
+	githubRefusedAt.Store(time.Now().UnixNano())
+	if req, _ := newGitHubRequest(context.Background(), "http://x", "ua", ""); req.Header.Get("Authorization") != "" {
+		t.Error("a token refused a moment ago was sent")
+	}
+	if githubHealth() != "unauthorized" {
+		t.Error("health does not say the token was refused")
+	}
+	githubRefusedAt.Store(time.Now().Add(-tokenRetryAfter - time.Second).UnixNano())
+	if req, _ := newGitHubRequest(context.Background(), "http://x", "ua", ""); req.Header.Get("Authorization") == "" {
+		t.Error("the token is never tried again")
 	}
 }

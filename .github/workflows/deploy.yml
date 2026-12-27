@@ -173,7 +173,6 @@ jobs:
           }
 
           check "healthz ok"            "https://chimney.beerpub.dev/healthz"  '"status":"ok"'
-          check "github token accepted" "https://chimney.beerpub.dev/healthz"  '"github":"ok"'
           check "dashboard loads"       "https://chimney.beerpub.dev/"         "Agent Pipeline Dashboard"
           check "cache stats"           "https://chimney.beerpub.dev/api/cache/stats" '"mem_entries"'
 
@@ -202,6 +201,9 @@ jobs:
             echo "- :x: github api proxy (HTTP ${GH_CODE:-000}, not a GitHub 200)" >> "$GITHUB_STEP_SUMMARY"
             FAIL=$((FAIL+1))
           fi
+
+          # After the proxied request: a fresh slot says "ok" until it has asked GitHub once.
+          check "github token accepted" "https://chimney.beerpub.dev/healthz"  '"github":"ok"'
 
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "**$PASS passed, $FAIL failed**" >> "$GITHUB_STEP_SUMMARY"

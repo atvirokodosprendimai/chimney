@@ -130,7 +130,8 @@ curl --resolve chimney.beerpub.dev:80:<NEW_IP> http://chimney.beerpub.dev/health
 ```
 
 Then move the `chimney.beerpub.dev` DNS address to `chimney-nbg1`'s IPv4 (and
-IPv6 if set). Caddy obtains the certificate within minutes of the DNS change
+IPv6 if set) and run `docker restart chimney-caddy-1` on the server: Caddy waits longer after each
+failed try, and the restart makes it ask again at once. Caddy obtains the certificate within minutes of the DNS change
 (ACME HTTP-01/TLS-ALPN-01 as soon as the name resolves here). Verify:
 
 ```bash

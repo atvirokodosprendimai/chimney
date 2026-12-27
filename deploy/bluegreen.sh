@@ -140,10 +140,16 @@ if ! docker compose \
     echo "ERROR: caddy or dragonfly did not start — the slots were not changed"
     exit 1
 fi
+CADDY_UP=false
 for _ in $(seq 1 20); do
-    curl -sf "${CADDY_ADMIN}/config/" >/dev/null 2>&1 && break
+    if curl -sf "${CADDY_ADMIN}/config/" >/dev/null 2>&1; then CADDY_UP=true; break; fi
     sleep 1
 done
+if [ "$CADDY_UP" != "true" ]; then
+    echo "ERROR: caddy does not answer on its admin address — the slots were not changed"
+    docker logs chimney-caddy-1 --tail=30 2>&1 || true
+    exit 1
+fi
 
 # ── Pin the inactive slot to the new image ──
 cat > "$OVERRIDE_FILE" <<EOF
@@ -198,6 +204,8 @@ printf 'reverse_proxy localhost:%s\n' "$INACTIVE_PORT" > "$UPSTREAM_FILE"
 if curl -sf -X POST "${CADDY_ADMIN}/load" \
     -H "Content-Type: text/caddyfile" \
     --data-binary @"$CADDYFILE" >/dev/null 2>&1; then
+    # Recorded at once: a run cut off after this must not take the live slot for the idle one.
+    echo "$INACTIVE" > "$ACTIVE_SLOT_FILE"
     echo "Caddy reloaded via admin API"
 else
     echo "ERROR: Caddy admin reload failed — rolling back"
@@ -219,8 +227,6 @@ docker compose \
     --env-file "$DEPLOY_DIR/.env" \
     stop --timeout 30 "chimney-${ACTIVE}" || true
 
-# ── Record new active slot ──
-echo "$INACTIVE" > "$ACTIVE_SLOT_FILE"
 
 # ── Clean up override ──
 rm -f "$OVERRIDE_FILE"
