@@ -126,6 +126,25 @@ if ! docker pull "$IMAGE"; then
     exit 1
 fi
 
+# ── Bring Caddy and the cache to what compose.yml says ──
+# On a server that still runs the old stack this replaces its Caddy (which read another
+# Caddyfile) and removes the services that are gone (wgmesh, watchtower, coroot). When nothing
+# changed it does nothing. The app slots are not named here, so the live one keeps running.
+echo ""
+echo "Bringing caddy and dragonfly up to date..."
+if ! docker compose \
+    -f "$COMPOSE_FILE" \
+    --project-directory "$DEPLOY_DIR" \
+    --env-file "$DEPLOY_DIR/.env" \
+    up -d --no-deps --remove-orphans caddy dragonfly; then
+    echo "ERROR: caddy or dragonfly did not start — the slots were not changed"
+    exit 1
+fi
+for _ in $(seq 1 20); do
+    curl -sf "${CADDY_ADMIN}/config/" >/dev/null 2>&1 && break
+    sleep 1
+done
+
 # ── Pin the inactive slot to the new image ──
 cat > "$OVERRIDE_FILE" <<EOF
 services:

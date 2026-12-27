@@ -84,7 +84,7 @@ jobs:
             exit 1
           fi
           if [ -z "$CHIMNEY_KNOWN_HOSTS" ]; then
-            echo "::error::repository variable CHIMNEY_KNOWN_HOSTS is empty — set it to the ssh known_hosts entry for ${SERVER} (hcloud server ip ${SERVER} | ssh-keyscan -t ed25519 <ip>)"
+            echo "::error::repository variable CHIMNEY_KNOWN_HOSTS is empty — set it to the ssh known_hosts entry for ${SERVER} (ssh-keyscan -t ed25519 <ip>, with the name in place of the address)"
             exit 1
           fi
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
@@ -98,19 +98,17 @@ jobs:
       - name: Resolve server address
         id: server
         env:
-          HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+          CHIMNEY_HOST: ${{ vars.CHIMNEY_HOST }}
         run: |
           set -euo pipefail
-          # hcloud CLI is preinstalled on the GitHub-hosted runner
-          if ! command -v hcloud >/dev/null 2>&1; then
-            curl -sL https://github.com/hetznercloud/cli/releases/latest/download/hcloud-linux-amd64.tar.gz \
-              | tar xz -C /usr/local/bin hcloud
+          # The address is public. A wrong one fails: ssh checks the pinned host key.
+          if [[ ! "$CHIMNEY_HOST" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+            echo "::error::repository variable CHIMNEY_HOST must be the IPv4 address of ${SERVER}"
+            exit 1
           fi
-          IP=$(hcloud server ip "${SERVER}")
-          [ -n "$IP" ] || { echo "::error::could not resolve ${SERVER} via hcloud"; exit 1; }
           echo "host=${SERVER}" >> "$GITHUB_OUTPUT"
-          echo "ip=${IP}" >> "$GITHUB_OUTPUT"
-          echo "Deploying to ${SERVER} (${IP})"
+          echo "ip=${CHIMNEY_HOST}" >> "$GITHUB_OUTPUT"
+          echo "Deploying to ${SERVER} (${CHIMNEY_HOST})"
 
       - name: Deploy via blue/green
         env:
@@ -138,7 +136,7 @@ jobs:
           fi
           printf 'GITHUB_TOKEN=%s\n' "$CHIMNEY_GITHUB_TOKEN" \
             | $SSH -o HostKeyAlias="$SERVER_HOST" "root@${SERVER_IP}" \
-              "set -eu; umask 077; cd ${SERVER_DIR}; { sed '/^GITHUB_TOKEN=/d' .env; cat; } > .env.new; mv .env.new .env"
+              "set -eu; umask 077; cd ${SERVER_DIR}; touch .env; { sed '/^GITHUB_TOKEN=/d' .env; cat; } > .env.new; mv .env.new .env"
 
           $SSH -o HostKeyAlias="$SERVER_HOST" "root@${SERVER_IP}" \
             "IMAGE='${IMAGE}' bash ${SERVER_DIR}/bluegreen.sh"

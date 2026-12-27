@@ -94,7 +94,10 @@ all of it. The order it follows:
    running containers (same project name, same service and container names) and
    recreates only the inactive slot — the live slot and Dragonfly are not
    touched. The new `compose.yml` has no `watchtower`, `wgmesh` or
-   `coroot-node-agent` service, so nothing else is created or removed here.
+   `coroot-node-agent` service: `bluegreen.sh` removes those leftovers and replaces the old Caddy
+   container just before this step (`up -d --no-deps --remove-orphans caddy dragonfly`), because the
+   old one reads another Caddyfile and would lose HTTPS at its next restart. That is a few seconds
+   without the front door, once.
 4. The slot ports, the Dragonfly address (`dragonfly:6379`) and the Caddy
    admin API (`localhost:2019`) are the same as before, so `/healthz` on the
    inactive slot answers exactly as it did on the old stack. That is the health
