@@ -126,6 +126,22 @@ func replace(t *testing.T, content, pattern, with string) string {
 	return re.ReplaceAllString(content, with)
 }
 
+// withoutVulnerabilityList leaves only our own rules to offer an update. An old Go
+// is also on the public list of known vulnerabilities, which hides a broken rule.
+func withoutVulnerabilityList(t *testing.T, settings string) string {
+	t.Helper()
+	var s map[string]any
+	if err := json.Unmarshal([]byte(settings), &s); err != nil {
+		t.Fatal(err)
+	}
+	s["osvVulnerabilityAlerts"] = false
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 // offers returns what Renovate would propose for a copy of this repository in
 // which Go and every image are out of date, keyed by dependency.
 func offers(t *testing.T) map[string][]update {
@@ -135,7 +151,7 @@ func offers(t *testing.T) map[string][]update {
 		old    = "${1}${2}@sha256:0000000000000000000000000000000000000000000000000000000000000000"
 	)
 	dir := t.TempDir()
-	write(t, dir, "renovate.json", read(t, "renovate.json"))
+	write(t, dir, "renovate.json", withoutVulnerabilityList(t, read(t, "renovate.json")))
 	write(t, dir, "go.mod", replace(t, read(t, "go.mod"), `(?m)^(toolchain go\d+\.\d+)\.\d+$`, "${1}.0"))
 	write(t, dir, "deploy/compose.yml", replace(t, read(t, "deploy/compose.yml"), digest, old))
 	write(t, dir, "deploy/Dockerfile.multiarch", replace(t, read(t, "deploy/Dockerfile.multiarch"), digest, old))
