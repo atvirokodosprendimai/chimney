@@ -4,6 +4,10 @@
   "extends": [
     "security:only-security-updates"
   ],
+  "dependencyDashboard": {
+    "enabled": true,
+    "autoclose": true
+  },
   "postUpdateOptions": [
     "gomodTidy"
   ],
@@ -17,7 +21,22 @@
   },
   "packageRules": [
     {
-      "description": "Go itself: patch releases carry the fixes for its standard library, which no vulnerability feed here covers",
+      "description": "Go itself: patch releases, also before a vulnerability list names the fix. Enabled without an update type on purpose: Renovate drops a disabled dependency before it knows the type",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchDepTypes": [
+        "toolchain"
+      ],
+      "enabled": true,
+      "separateMinorPatch": true,
+      "automerge": true,
+      "labels": [
+        "security"
+      ]
+    },
+    {
+      "description": "Go itself: nothing but patch releases",
       "matchManagers": [
         "gomod"
       ],
@@ -25,13 +44,10 @@
         "toolchain"
       ],
       "matchUpdateTypes": [
-        "patch"
+        "major",
+        "minor"
       ],
-      "enabled": true,
-      "automerge": true,
-      "labels": [
-        "security"
-      ]
+      "enabled": false
     },
     {
       "description": "The web server and the base images: new builds of the same pinned tag",
@@ -43,14 +59,28 @@
         "alpine",
         "busybox"
       ],
-      "matchUpdateTypes": [
-        "digest"
-      ],
       "enabled": true,
       "automerge": true,
       "labels": [
         "security"
       ]
+    },
+    {
+      "description": "The web server and the base images: never another tag",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "caddy",
+        "alpine",
+        "busybox"
+      ],
+      "matchUpdateTypes": [
+        "major",
+        "minor",
+        "patch"
+      ],
+      "enabled": false
     }
   ]
 }
