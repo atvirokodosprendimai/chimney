@@ -73,6 +73,19 @@ jobs:
           echo "SSH_KEY_FILE=$HOME/.ssh/chimney" >> "$GITHUB_ENV"
           echo "SSH_KNOWN_HOSTS_FILE=$HOME/.ssh/known_hosts" >> "$GITHUB_ENV"
 
+      - name: Install hcloud
+        run: |
+          set -euo pipefail
+          if [ -z "$HCLOUD_TOKEN" ]; then
+            echo "::error::secret HCLOUD_TOKEN is empty"
+            exit 1
+          fi
+          hcloud version >/dev/null 2>&1 || {
+            curl -fsSL https://github.com/hetznercloud/cli/releases/latest/download/hcloud-linux-amd64.tar.gz \
+              | tar xz -C /usr/local/bin hcloud
+          }
+          hcloud version
+
       # ──────────────── PROVISION ────────────────
       - name: Provision chimney-nbg1
         if: inputs.action == 'provision'
@@ -84,11 +97,6 @@ jobs:
           OTEL_LOGS_ENDPOINT: ${{ vars.CHIMNEY_OTEL_LOGS_ENDPOINT }}
         run: |
           set -euo pipefail
-          hcloud version >/dev/null 2>&1 || {
-            curl -sL https://github.com/hetznercloud/cli/releases/latest/download/hcloud-linux-amd64.tar.gz \
-              | tar xz -C /usr/local/bin hcloud
-          }
-
           SERVER="chimney-nbg1"
           PUB_KEY=$(cat ~/.ssh/chimney.pub)
 
@@ -254,8 +262,13 @@ jobs:
 
           # Refuse any server the DNS name currently points to.
           for name in "${NAMES[@]}"; do
-            IP=$(hcloud server ip "$name" 2>/dev/null || true)
-            if [ -n "$IP" ] && printf '%s\n' "$DNS_IPS" | grep -qxF "$IP"; then
+            # An address that cannot be read must stop the run: without it this check says nothing.
+            IP=$(hcloud server ip "$name") || IP=""
+            if [[ ! "$IP" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+              echo "::error::could not read the address of $name — nothing was deleted"
+              exit 1
+            fi
+            if grep -qxF "$IP" <<< "$DNS_IPS"; then
               echo "::error::refusing to delete $name: chimney.beerpub.dev currently points to its address $IP"
               exit 1
             fi
