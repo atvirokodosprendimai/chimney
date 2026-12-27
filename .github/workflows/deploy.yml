@@ -1,15 +1,20 @@
 name: Chimney Deploy
 
 # Triggered after build.yml pushes a new image to ghcr.io.
-# Performs blue/green deploy on origin servers and verifies edge health.
+# Deploys to the single server chimney-nbg1 by name (no Hetzner discovery,
+# no edge step, no watchtower wait), then runs smoke tests against
+# chimney.beerpub.dev.
 #
 # Flow:
-#   1. Discover chimney-* servers via Hetzner labels
-#   2. Blue/green deploy on each origin (nbg1, fsn1) sequentially
-#      — new image pulled, inactive slot started, health check, Caddy switched,
-#        old slot drained and stopped
-#   3. Edge servers self-update via watchtower (30s poll) — no SSH needed
-#   4. Smoke tests against chimney.beerpub.dev
+#   1. Resolve the exact sha-<commit> image tag of the build
+#   2. SSH to chimney-nbg1 with a known_hosts entry read from the repository
+#      variable CHIMNEY_KNOWN_HOSTS
+#   3. Copy deploy/compose.yml, deploy/Caddyfile and deploy/bluegreen.sh,
+#      then run bluegreen.sh — it starts the inactive slot, waits for /healthz,
+#      switches Caddy's upstream.conf, and puts the old state back if the
+#      health check fails
+#   4. Smoke tests over HTTPS, including a proxied GitHub API request that
+#      must be answered by GitHub with 200 (a refused token fails the deploy)
 
 on:
   workflow_run:
@@ -19,8 +24,8 @@ on:
   workflow_dispatch:
     inputs:
       image:
-        description: "Image to deploy (e.g. sha-abc1234). Empty = latest."
-        required: false
+        description: "Exact image tag to deploy (e.g. sha-ca530490)"
+        required: true
         default: ""
 
 concurrency:
@@ -28,12 +33,13 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
   IMAGE_BASE: ghcr.io/atvirokodosprendimai/chimney
+  SERVER: chimney-nbg1
+  SERVER_DIR: /opt/chimney
 
 jobs:
   deploy:
-    name: Blue/green deploy to origins
+    name: Deploy to chimney-nbg1
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Skip if triggered by a failed build
@@ -45,91 +51,97 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install hcloud CLI
-        run: |
-          curl -sL https://github.com/hetznercloud/cli/releases/latest/download/hcloud-linux-amd64.tar.gz \
-            | tar xz -C /usr/local/bin hcloud
-
       - name: Resolve image tag
         id: image
+        env:
+          INPUT_IMAGE: ${{ inputs.image }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          if [ -n "${{ inputs.image }}" ]; then
-            TAG="${{ env.IMAGE_BASE }}:${{ inputs.image }}"
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            [ -n "$INPUT_IMAGE" ] || { echo "::error::image input is required (exact sha- tag)"; exit 1; }
+            TAG="$INPUT_IMAGE"
           else
-            # Use the SHA tag from the triggering build, or fall back to latest
-            SHA="${{ github.event.workflow_run.head_sha }}"
-            if [ -n "$SHA" ]; then
-              SHORT="${SHA::8}"
-              TAG="${{ env.IMAGE_BASE }}:sha-${SHORT}"
-            else
-              TAG="${{ env.IMAGE_BASE }}:latest"
-            fi
+            [ -n "$HEAD_SHA" ] || { echo "::error::no head_sha on the triggering build"; exit 1; }
+            TAG="sha-${HEAD_SHA::8}"
           fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "Deploying image: ${TAG}"
+          # Never deploy :latest — only the exact sha- tag of a build
+          if [[ ! "$TAG" =~ ^sha-[0-9a-f]{8}$ ]]; then
+            echo "::error::refusing to deploy '$TAG': expected an exact sha-<8 hex> tag"
+            exit 1
+          fi
+          echo "tag=${IMAGE_BASE}:${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Deploying image: ${IMAGE_BASE}:${TAG}"
 
-      - name: Setup SSH key
+      - name: Setup SSH key and known hosts
+        env:
+          CHIMNEY_SSH_KEY: ${{ secrets.CHIMNEY_SSH_KEY }}
+          CHIMNEY_KNOWN_HOSTS: ${{ vars.CHIMNEY_KNOWN_HOSTS }}
         run: |
+          set -euo pipefail
+          if [ -z "$CHIMNEY_SSH_KEY" ]; then
+            echo "::error::secret CHIMNEY_SSH_KEY is empty — set it to the deploy private key"
+            exit 1
+          fi
+          if [ -z "$CHIMNEY_KNOWN_HOSTS" ]; then
+            echo "::error::repository variable CHIMNEY_KNOWN_HOSTS is empty — set it to the ssh known_hosts entry for ${SERVER} (ssh-keyscan -t ed25519 <ip>, with the name in place of the address)"
+            exit 1
+          fi
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          echo "${{ secrets.CHIMNEY_SSH_KEY }}" > ~/.ssh/chimney
+          printf '%s\n' "$CHIMNEY_SSH_KEY" > ~/.ssh/chimney
           chmod 600 ~/.ssh/chimney
+          printf '%s\n' "$CHIMNEY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
           echo "SSH_KEY_FILE=$HOME/.ssh/chimney" >> "$GITHUB_ENV"
+          echo "SSH_KNOWN_HOSTS_FILE=$HOME/.ssh/known_hosts" >> "$GITHUB_ENV"
 
-      - name: Discover origin servers
-        id: origins
+      - name: Resolve server address
+        id: server
+        env:
+          CHIMNEY_HOST: ${{ vars.CHIMNEY_HOST }}
         run: |
           set -euo pipefail
-          SERVERS=$(hcloud server list -l "service=chimney,role=origin" \
-            -o noheader -o columns=name,ipv4,type 2>/dev/null) || true
-
-          if [ -z "$SERVERS" ]; then
-            echo "No origin servers found — skipping deploy"
-            echo "found=false" >> "$GITHUB_OUTPUT"
-            exit 0
+          # The address is public. A wrong one fails: ssh checks the pinned host key.
+          if [[ ! "$CHIMNEY_HOST" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+            echo "::error::repository variable CHIMNEY_HOST must be the IPv4 address of ${SERVER}"
+            exit 1
           fi
-          echo "found=true" >> "$GITHUB_OUTPUT"
-          echo "$SERVERS"
+          echo "host=${SERVER}" >> "$GITHUB_OUTPUT"
+          echo "ip=${CHIMNEY_HOST}" >> "$GITHUB_OUTPUT"
+          echo "Deploying to ${SERVER} (${CHIMNEY_HOST})"
 
-          # Emit as file for next steps
-          echo "$SERVERS" > /tmp/origins.txt
-
-      - name: Blue/green deploy to origins
-        if: steps.origins.outputs.found == 'true'
+      - name: Deploy via blue/green
+        env:
+          IMAGE: ${{ steps.image.outputs.tag }}
+          SERVER_HOST: ${{ steps.server.outputs.host }}
+          SERVER_IP: ${{ steps.server.outputs.ip }}
+          CHIMNEY_GITHUB_TOKEN: ${{ secrets.CHIMNEY_GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          IMAGE="${{ steps.image.outputs.tag }}"
+          SSH="ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$SSH_KNOWN_HOSTS_FILE -o IdentitiesOnly=yes -o LogLevel=ERROR -i $SSH_KEY_FILE"
+          SCP="scp -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$SSH_KNOWN_HOSTS_FILE -o IdentitiesOnly=yes -o LogLevel=ERROR -i $SSH_KEY_FILE"
 
-          echo "## Deploy: $IMAGE" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
+          # Copy deploy files (keeps compose, Caddyfile and bluegreen.sh current).
+          # To the IP, but verified against the known_hosts entry for the name:
+          # the HostKeyAlias below makes ssh/scp look up the name's host key.
+          $SCP -o HostKeyAlias="$SERVER_HOST" \
+            deploy/bluegreen.sh deploy/compose.yml deploy/Caddyfile \
+            "root@${SERVER_IP}:${SERVER_DIR}/"
 
-          while IFS= read -r line; do
-            name=$(echo "$line" | awk '{print $1}')
-            ip=$(echo "$line" | awk '{print $2}')
-            [ -z "$name" ] && continue
+          # The token goes over stdin, never on a command line. The slot that
+          # bluegreen.sh starts next reads it, so a new token needs only a deploy.
+          if [ -z "$CHIMNEY_GITHUB_TOKEN" ]; then
+            echo "::error::secret CHIMNEY_GITHUB_TOKEN is empty — set it to a read-only GitHub token (public repositories)"
+            exit 1
+          fi
+          printf 'GITHUB_TOKEN=%s\n' "$CHIMNEY_GITHUB_TOKEN" \
+            | $SSH -o HostKeyAlias="$SERVER_HOST" "root@${SERVER_IP}" \
+              "set -eu; umask 077; cd ${SERVER_DIR}; touch .env; { sed '/^GITHUB_TOKEN=/d' .env; cat; } > .env.new; mv .env.new .env"
 
-            echo "=== Deploy to $name ($ip) ==="
+          $SSH -o HostKeyAlias="$SERVER_HOST" "root@${SERVER_IP}" \
+            "IMAGE='${IMAGE}' bash ${SERVER_DIR}/bluegreen.sh"
 
-            # Copy deploy files (keeps compose + caddy config current)
-            scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o LogLevel=ERROR -i "$SSH_KEY_FILE" \
-                deploy/bluegreen.sh \
-                deploy/compose.origin.yml \
-                deploy/Caddyfile.origin \
-                "root@${ip}:/opt/chimney/"
-
-            # Run blue/green deploy — passes image as env var
-            ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o LogLevel=ERROR -i "$SSH_KEY_FILE" "root@${ip}" \
-                "IMAGE='${IMAGE}' bash /opt/chimney/bluegreen.sh"
-
-            echo "- **$name** ($ip): deployed ✓" >> "$GITHUB_STEP_SUMMARY"
-          done < /tmp/origins.txt
-
-      - name: Wait for edge self-update (watchtower)
-        run: |
-          echo "Edge nodes update automatically via watchtower (30s poll)."
-          echo "Waiting 60s for edges to converge on new image..."
-          sleep 60
+          echo "- **${SERVER_HOST}** (${SERVER_IP}): deployed ✓" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Smoke tests
         run: |
@@ -141,28 +153,57 @@ jobs:
 
           check() {
             local desc="$1" url="$2" expect="$3"
-            local attempt=1 body=""
+            local attempt=1 out="" code="" body=""
             while [ $attempt -le 3 ]; do
-              body=$(curl -sf --max-time 15 "$url" 2>/dev/null) || body=""
-              case "$body" in
-                *"$expect"*)
-                  echo "  PASS: $desc"
-                  echo "- :white_check_mark: $desc" >> "$GITHUB_STEP_SUMMARY"
-                  PASS=$((PASS+1))
-                  return ;;
-              esac
+              out=$(curl -s --max-time 15 -w $'\n%{http_code}' "$url" 2>/dev/null) || out=$'\n000'
+              code=$(printf '%s' "$out" | tail -n1)
+              body=$(printf '%s' "$out" | sed '$d')
+              if [ "$code" = "200" ] && printf '%s' "$body" | grep -qF -- "$expect"; then
+                echo "  PASS: $desc"
+                echo "- :white_check_mark: $desc" >> "$GITHUB_STEP_SUMMARY"
+                PASS=$((PASS+1))
+                return
+              fi
               attempt=$((attempt+1))
               [ $attempt -le 3 ] && sleep 10
             done
-            echo "  FAIL: $desc (expected '$expect', got: ${body:0:80})"
+            echo "  FAIL: $desc (expected HTTP 200 with '$expect', got HTTP ${code:-000}: ${body:0:120})"
             echo "- :x: $desc" >> "$GITHUB_STEP_SUMMARY"
             FAIL=$((FAIL+1))
           }
 
           check "healthz ok"            "https://chimney.beerpub.dev/healthz"  '"status":"ok"'
           check "dashboard loads"       "https://chimney.beerpub.dev/"         "Agent Pipeline Dashboard"
-          check "github api proxy"      "https://chimney.beerpub.dev/api/github/pulls?per_page=1&state=all" '"number"'
           check "cache stats"           "https://chimney.beerpub.dev/api/cache/stats" '"mem_entries"'
+
+          # Proxied GitHub request: the body must come from GitHub and the
+          # proxy must answer 200. A refused token (401 from GitHub) fails this.
+          GH_URL="https://chimney.beerpub.dev/api/github/pulls?per_page=1&state=all"
+          GH_OK=0
+          GH_CODE=""
+          GH_BODY=""
+          for attempt in 1 2 3; do
+            GH_OUT=$(curl -s --max-time 15 -w $'\n%{http_code}' "$GH_URL" 2>/dev/null) || GH_OUT=$'\n000'
+            GH_CODE=$(printf '%s' "$GH_OUT" | tail -n1)
+            GH_BODY=$(printf '%s' "$GH_OUT" | sed '$d')
+            if [ "$GH_CODE" = "200" ] && printf '%s' "$GH_BODY" | grep -qF '"number"'; then
+              GH_OK=1
+              break
+            fi
+            sleep 10
+          done
+          if [ "$GH_OK" = "1" ]; then
+            echo "  PASS: github api proxy answered by GitHub with 200"
+            echo "- :white_check_mark: github api proxy answered by GitHub with 200" >> "$GITHUB_STEP_SUMMARY"
+            PASS=$((PASS+1))
+          else
+            echo "  FAIL: github api proxy (expected HTTP 200 from GitHub with a PR object, got HTTP ${GH_CODE:-000}: ${GH_BODY:0:120})"
+            echo "- :x: github api proxy (HTTP ${GH_CODE:-000}, not a GitHub 200)" >> "$GITHUB_STEP_SUMMARY"
+            FAIL=$((FAIL+1))
+          fi
+
+          # After the proxied request: a fresh slot says "ok" until it has asked GitHub once.
+          check "github token accepted" "https://chimney.beerpub.dev/healthz"  '"github":"ok"'
 
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "**$PASS passed, $FAIL failed**" >> "$GITHUB_STEP_SUMMARY"
@@ -171,4 +212,4 @@ jobs:
 
       - name: Cleanup
         if: always()
-        run: rm -f ~/.ssh/chimney || true
+        run: rm -f ~/.ssh/chimney ~/.ssh/known_hosts || true

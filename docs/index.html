@@ -223,6 +223,8 @@ footer { text-align: center; color: var(--muted); font-size: 0.75rem; padding: 2
   </div>
 </div>
 
+<div id="github-status" class="rate-info" style="display:none;margin:-1rem 0 1rem;color:var(--yellow)"></div>
+
 <!-- ══════════════════════════════════════════════════════════════════
      TRACTION ROADMAP — outcomes, not outputs
      ══════════════════════════════════════════════════════════════════ -->
@@ -302,7 +304,7 @@ footer { text-align: center; color: var(--muted); font-size: 0.75rem; padding: 2
     <ul>
       <li><s>NAT relay flapping fix</s> &check; PR <a href="https://github.com/atvirokodosprendimai/wgmesh/pull/464">#464</a> merged</li>
       <li><s>Landing page</s> &check; <a href="https://cloudroof.eu">cloudroof.eu</a> + PR <a href="https://github.com/atvirokodosprendimai/wgmesh/pull/477">#477</a></li>
-      <li>Dogfood stability: 1 week with zero critical bugs (target: 2026-04-17)</li>
+      <li>Dogfood stability: 1 week with zero critical bugs</li>
       <li>Observability metrics endpoint (<a href="https://github.com/atvirokodosprendimai/wgmesh/issues/470">#470</a>)</li>
       <li>Connection retry backoff (<a href="https://github.com/atvirokodosprendimai/wgmesh/issues/471">#471</a>)</li>
       <li>Billing integration &mdash; Polar.sh or Stripe</li>
@@ -356,7 +358,7 @@ footer { text-align: center; color: var(--muted); font-size: 0.75rem; padding: 2
       <div class="tier-price">$20/mo</div>
       <ul>
         <li>Everything in Founding Member</li>
-        <li>cloudroof.eu edge node — beta access Q2 2026, you're in queue</li>
+        <li>cloudroof.eu edge node</li>
         <li>Private Discord/Matrix channel</li>
         <li>Logo on project README</li>
       </ul>
@@ -1017,6 +1019,16 @@ async function ghFetch(path) {
     return cached.data;
   }
 
+  if (res.status === 401) {
+    // GitHub refused the server's token; show one plain line, not blank numbers.
+    const ghEl = document.getElementById('github-status');
+    if (ghEl) {
+      ghEl.textContent = 'GitHub refused the server token (401). Showing GitHub’s unauthenticated limit (60 requests/hr).';
+      ghEl.style.display = '';
+    }
+    throw new Error('GitHub refused the server token (401)');
+  }
+
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
 
   cacheMisses++;
@@ -1131,6 +1143,20 @@ async function fetchPipelineSummary() {
     const res = await fetch(`${origin}/api/pipeline/summary`, { cache: 'no-store' });
     if (!res.ok) return;
     const data = await res.json();
+
+    // A refused GitHub token: the proxy still answers 200 without the token,
+    // but say so in a plain line rather than leave the numbers unexplained.
+    const ghEl = document.getElementById('github-status');
+    if (ghEl) {
+      const gh = await fetch(`${origin}/healthz`, { cache: 'no-store' })
+        .then(r => r.json()).catch(() => ({}));
+      if (gh.github === 'unauthorized') {
+        ghEl.textContent = 'GitHub refused the server token, so these numbers come from GitHub’s unauthenticated limit (60 requests/hr) and may stop updating.';
+        ghEl.style.display = '';
+      } else {
+        ghEl.style.display = 'none';
+      }
+    }
 
     const versionEl = document.getElementById('traction-wgmesh-version');
     if (versionEl) versionEl.textContent = data.wgmesh_version || 'unknown';

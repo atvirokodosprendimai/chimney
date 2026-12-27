@@ -1,0 +1,132 @@
+# Docker Compose: chimney on one server (chimney-nbg1, cax11, Nuremberg).
+#
+# Everything runs here: Caddy terminates TLS for chimney.beerpub.dev (automatic
+# HTTPS, HTTP redirected to HTTPS), the app runs in two blue/green slots, and
+# Dragonfly is the shared cache.
+#
+# Blue/green switching (deploy/bluegreen.sh):
+#   - chimney-blue  listens on 127.0.0.1:8081, chimney-green on 127.0.0.1:8082
+#   - upstream.conf holds the Caddy directive `reverse_proxy localhost:<port>`
+#   - bluegreen.sh starts the inactive slot on the exact sha- image, waits for
+#     /healthz, rewrites upstream.conf, reloads Caddy through its admin API
+#     (localhost:2019 only), then stops the old slot.
+#
+# Images:
+#   - third-party images are pinned by digest (the version is in the comment)
+#   - the chimney slots use the sha-<commit> tag of the build, never :latest;
+#     bluegreen.sh overrides the image of the slot it starts
+#
+# No wgmesh, no watchtower, no privileged coroot agent: none are part of the
+# one-server design. Traces and logs go to table.beerpub.dev only when its
+# endpoints are set in .env (OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+# OTEL_EXPORTER_OTLP_LOGS_ENDPOINT); with them empty the app runs normally.
+
+name: chimney
+
+networks:
+  internal:
+    driver: bridge
+
+volumes:
+  caddy_data:
+  caddy_config:
+  dragonfly_data:
+
+services:
+
+  # Dragonfly v2.2.1 (docker.dragonflydb.io/dragonflydb/dragonfly:latest,
+  # digest read from the registry on 2026-12-27)
+  dragonfly:
+    image: docker.dragonflydb.io/dragonflydb/dragonfly@sha256:5fb33b152ccf54d304e1914cb6b94e0a18f06a70140762f50ed51a63de49c858
+    restart: unless-stopped
+    ulimits:
+      memlock: -1
+    command:
+      - --bind=0.0.0.0
+      - --port=6379
+      - --maxmemory=512mb
+      - --proactor_threads=2
+      - --force_epoll
+      - --alsologtostderr
+    volumes:
+      - dragonfly_data:/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -h 127.0.0.1 -p 6379 ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 20s
+
+  # Caddy 2.11.9 (caddy:2-alpine as of 2026-12-27),
+  # digest read from the registry
+  caddy:
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./upstream.conf:/etc/caddy/upstream.conf:rw
+      - caddy_data:/data
+      - caddy_config:/config
+
+  # The slots are started by bluegreen.sh with an image override (sha- tag);
+  # this base image is the same exact sha- tag, never :latest.
+  chimney-blue:
+    image: ghcr.io/atvirokodosprendimai/chimney:sha-ca530490
+    restart: unless-stopped
+    command:
+      - -addr=:8080
+      - -docs=/docs
+      - -redis=dragonfly:6379
+    environment:
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITHUB_ORG: ${GITHUB_ORG:-}
+      GITHUB_REPOS_EXCLUDE: ${GITHUB_REPOS_EXCLUDE:-}
+      SLOT: blue
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: ${OTEL_EXPORTER_OTLP_LOGS_ENDPOINT:-}
+      OTEL_SERVICE_NAME: "chimney"
+      OTEL_RESOURCE_ATTRIBUTES: "deployment.slot=blue"
+    ports:
+      - "127.0.0.1:8081:8080"
+    networks:
+      - internal
+    depends_on:
+      - dragonfly
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  chimney-green:
+    image: ghcr.io/atvirokodosprendimai/chimney:sha-ca530490
+    restart: unless-stopped
+    command:
+      - -addr=:8080
+      - -docs=/docs
+      - -redis=dragonfly:6379
+    environment:
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITHUB_ORG: ${GITHUB_ORG:-}
+      GITHUB_REPOS_EXCLUDE: ${GITHUB_REPOS_EXCLUDE:-}
+      SLOT: green
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: ${OTEL_EXPORTER_OTLP_LOGS_ENDPOINT:-}
+      OTEL_SERVICE_NAME: "chimney"
+      OTEL_RESOURCE_ATTRIBUTES: "deployment.slot=green"
+    ports:
+      - "127.0.0.1:8082:8080"
+    networks:
+      - internal
+    depends_on:
+      - dragonfly
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s

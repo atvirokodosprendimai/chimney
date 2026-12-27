@@ -1,24 +1,17 @@
 name: Chimney Infrastructure
 
-# Provisions and manages the four-server chimney fleet:
-#
-#   Origins (blue/green deployment targets):
-#     chimney-nbg1  — cax11 arm64, nbg1 (primary EU origin)
-#     chimney-fsn1  — cax11 arm64, hel1 (secondary EU origin; fsn1 capacity unavailable)
-#
-#   Edges (watchtower auto-update):
-#     chimney-hel1  — cax11 arm64, hel1 (EU edge)
-#     chimney-ash   — cpx11 amd64, ash  (US edge)
-#
-# All four servers are labeled service=chimney so chimney-deploy.yml
-# can discover them automatically.
+# One server: chimney-nbg1 (cax11 arm64, nbg1), the only server in the design.
+# It runs TLS for chimney.beerpub.dev (Caddy), the app in two blue/green slots
+# and the Dragonfly cache — see deploy/.
 #
 # Actions:
-#   provision  — create all servers; origins self-bootstrap via cloud-init (no SSH needed)
-#                edge servers: run bootstrap after origins are healthy + WG mesh converged
-#   teardown   — delete all chimney servers
-#   status     — list servers and check SSH reachability
-#   bootstrap  — run setup scripts on existing servers via SSH (after rebuild or for edges)
+#   provision — create chimney-nbg1 only; it self-bootstraps via cloud-init
+#   status    — read only: list servers and check SSH reachability
+#   teardown  — delete only names typed into the inputs, each checked against
+#               the fixed list (chimney-hel1, chimney-fsn1, chimney-ash,
+#               chimney-nbg1); refuses chimney-nbg1 unless a second input
+#               repeats that name; refuses any server the DNS name currently
+#               points to. No deletion by pattern or label.
 
 on:
   workflow_dispatch:
@@ -31,7 +24,14 @@ on:
           - provision
           - teardown
           - status
-          - bootstrap
+      servers:
+        description: "teardown: server names to delete, comma or space separated (e.g. chimney-hel1)"
+        required: false
+        default: ""
+      confirm_nbg1:
+        description: "teardown: type chimney-nbg1 again to allow deleting chimney-nbg1"
+        required: false
+        default: ""
 
 concurrency:
   group: chimney-infra
@@ -50,35 +50,46 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        if: inputs.action == 'bootstrap'
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.25.x"
-          cache: true
-
-      - name: Install hcloud CLI
-        run: |
-          curl -sL https://github.com/hetznercloud/cli/releases/latest/download/hcloud-linux-amd64.tar.gz \
-            | tar xz -C /usr/local/bin hcloud
-          hcloud version
-
       - name: Setup SSH key
         if: inputs.action != 'teardown'
-        run: |
-          mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          echo "${{ secrets.CHIMNEY_SSH_KEY }}" > ~/.ssh/chimney
-          chmod 600 ~/.ssh/chimney
-          ssh-keygen -y -f ~/.ssh/chimney > ~/.ssh/chimney.pub
-          echo "SSH_KEY_FILE=$HOME/.ssh/chimney" >> "$GITHUB_ENV"
-          echo "Deploy key: $(ssh-keygen -lf ~/.ssh/chimney.pub)"
-
-      # ──────────────── PROVISION ────────────────
-      - name: Provision servers
-        if: inputs.action == 'provision'
+        env:
+          CHIMNEY_SSH_KEY: ${{ secrets.CHIMNEY_SSH_KEY }}
+          CHIMNEY_KNOWN_HOSTS: ${{ vars.CHIMNEY_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$CHIMNEY_SSH_KEY" > ~/.ssh/chimney
+          chmod 600 ~/.ssh/chimney
+          ssh-keygen -y -f ~/.ssh/chimney > ~/.ssh/chimney.pub
+          # status is read only: an empty known_hosts just means SSH is not
+          # checked for reachability there (provision does not use SSH).
+          if [ -n "$CHIMNEY_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$CHIMNEY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+            chmod 600 ~/.ssh/known_hosts
+          else
+            : > ~/.ssh/known_hosts
+            echo "::warning::repository variable CHIMNEY_KNOWN_HOSTS is empty — SSH reachability in status cannot be checked"
+          fi
+          echo "SSH_KEY_FILE=$HOME/.ssh/chimney" >> "$GITHUB_ENV"
+          echo "SSH_KNOWN_HOSTS_FILE=$HOME/.ssh/known_hosts" >> "$GITHUB_ENV"
 
+      # ──────────────── PROVISION ────────────────
+      - name: Provision chimney-nbg1
+        if: inputs.action == 'provision'
+        env:
+          CHIMNEY_GITHUB_TOKEN: ${{ secrets.CHIMNEY_GITHUB_TOKEN }}
+          GITHUB_ORG: ${{ vars.CHIMNEY_GITHUB_ORG }}
+          GITHUB_REPOS_EXCLUDE: ${{ vars.CHIMNEY_GITHUB_REPOS_EXCLUDE }}
+          OTEL_TRACES_ENDPOINT: ${{ vars.CHIMNEY_OTEL_TRACES_ENDPOINT }}
+          OTEL_LOGS_ENDPOINT: ${{ vars.CHIMNEY_OTEL_LOGS_ENDPOINT }}
+        run: |
+          set -euo pipefail
+          hcloud version >/dev/null 2>&1 || {
+            curl -sL https://github.com/hetznercloud/cli/releases/latest/download/hcloud-linux-amd64.tar.gz \
+              | tar xz -C /usr/local/bin hcloud
+          }
+
+          SERVER="chimney-nbg1"
           PUB_KEY=$(cat ~/.ssh/chimney.pub)
 
           # Upload SSH key to Hetzner (idempotent)
@@ -95,10 +106,21 @@ jobs:
           fi
           echo "Using Hetzner SSH key ID: $KEY_ID"
 
-          # Generate cloud-init for an origin server.
-          # All setup files are embedded as base64 blobs; setup-origin.sh runs
-          # on first boot via runcmd. No SSH needed from CI runners.
-          origin_cloud_init() {
+          if hcloud server describe "$SERVER" >/dev/null 2>&1; then
+            IP=$(hcloud server ip "$SERVER")
+            echo "$SERVER: already exists ($IP) — skipping"
+            echo "- **$SERVER** ($IP): already existed" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # cloud-init writes the deploy files and the first-run setup script.
+          # Values that are not available as variables are written as empty,
+          # so the server starts even when a variable is not set.
+          ENV_B64=$(printf 'GITHUB_TOKEN=%s\nGITHUB_ORG=%s\nGITHUB_REPOS_EXCLUDE=%s\nOTEL_EXPORTER_OTLP_TRACES_ENDPOINT=%s\nOTEL_EXPORTER_OTLP_LOGS_ENDPOINT=%s\n' \
+            "$CHIMNEY_GITHUB_TOKEN" "$GITHUB_ORG" "$GITHUB_REPOS_EXCLUDE" \
+            "$OTEL_TRACES_ENDPOINT" "$OTEL_LOGS_ENDPOINT" | base64 | tr -d '\n')
+
+          {
             echo "#cloud-config"
             echo ""
             echo "write_files:"
@@ -111,15 +133,13 @@ jobs:
             echo "      PermitRootLogin yes"
             echo "      AuthorizedKeysFile .ssh/authorized_keys"
             echo "    permissions: '0644'"
-            for f in compose.origin.yml Caddyfile.origin bluegreen.sh setup-origin.sh; do
+            for f in setup-origin.sh compose.yml Caddyfile bluegreen.sh; do
+              [ -f "deploy/$f" ] || { echo "::error::deploy/$f is missing" >&2; exit 1; }
               echo "  - path: /tmp/$f"
               echo "    encoding: b64"
-              printf "    content: %s\n" "$(base64 deploy/$f | tr -d '\n')"
+              printf "    content: %s\n" "$(base64 < "deploy/$f" | tr -d '\n')"
               [[ "$f" == *.sh ]] && echo "    permissions: '0755'"
             done
-            ENV_B64=$(printf 'GITHUB_TOKEN=%s\nWGMESH_SECRET=%s\n' \
-              '${{ secrets.PUSH_TOKEN }}' \
-              '${{ secrets.WGMESH_SECRET }}' | base64 | tr -d '\n')
             echo "  - path: /tmp/.chimney-env"
             echo "    encoding: b64"
             printf "    content: %s\n" "$ENV_B64"
@@ -129,249 +149,126 @@ jobs:
             echo "  - \"mkdir -p /root/.ssh && chmod 700 /root/.ssh && chmod 600 /root/.ssh/authorized_keys\""
             echo "  - \"systemctl restart sshd\""
             echo "  - \"bash -c 'set -a; . /tmp/.chimney-env; set +a; bash /tmp/setup-origin.sh > /var/log/chimney-setup.log 2>&1; rm -f /tmp/.chimney-env'\""
-          }
+          } > /tmp/cloud-init-nbg1.yaml
 
-          # Generate cloud-init for an edge server.
-          # Installs Docker and writes config files. The edge stack is started
-          # by the bootstrap action once origin WireGuard IPs are known.
-          edge_cloud_init() {
-            echo "#cloud-config"
-            echo ""
-            echo "write_files:"
-            echo "  - path: /root/.ssh/authorized_keys"
-            printf "    content: |\n      %s\n" "$PUB_KEY"
-            echo "    permissions: '0600'"
-            echo "    owner: root:root"
-            echo "  - path: /etc/ssh/sshd_config.d/90-chimney.conf"
-            echo "    content: |"
-            echo "      PermitRootLogin yes"
-            echo "      AuthorizedKeysFile .ssh/authorized_keys"
-            echo "    permissions: '0644'"
-            for f in compose.edge.yml Caddyfile.edge setup-edge.sh; do
-              echo "  - path: /tmp/$f"
-              echo "    encoding: b64"
-              printf "    content: %s\n" "$(base64 deploy/$f | tr -d '\n')"
-              [[ "$f" == *.sh ]] && echo "    permissions: '0755'"
-            done
-            ENV_B64=$(printf 'WGMESH_SECRET=%s\n' \
-              '${{ secrets.WGMESH_SECRET }}' | base64 | tr -d '\n')
-            echo "  - path: /tmp/.chimney-env"
-            echo "    encoding: b64"
-            printf "    content: %s\n" "$ENV_B64"
-            echo "    permissions: '0600'"
-            echo ""
-            echo "runcmd:"
-            echo "  - \"mkdir -p /root/.ssh && chmod 700 /root/.ssh && chmod 600 /root/.ssh/authorized_keys\""
-            echo "  - \"systemctl restart sshd\""
-            echo "  - curl -fsSL https://get.docker.com | sh"
-            echo "  - systemctl enable --now docker"
-          }
+          hcloud server create \
+            --name "$SERVER" \
+            --type "cax11" \
+            --image "ubuntu-24.04" \
+            --location "nbg1" \
+            --user-data-from-file /tmp/cloud-init-nbg1.yaml \
+            --ssh-key "chimney-deploy-key" \
+            --label "service=chimney" \
+            --label "role=origin" \
+            --label "arch=arm64" \
+            --label "location=nbg1"
 
-          # Server definitions: name|location|type|arch|role
-          SERVERS=(
-            "chimney-nbg1|nbg1|cax11|arm64|origin"
-            "chimney-fsn1|hel1|cax11|arm64|origin"
-            "chimney-hel1|hel1|cax11|arm64|edge"
-            "chimney-ash|ash|cpx11|amd64|edge"
-          )
-
-          echo "## Provisioned Servers" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-
-          for spec in "${SERVERS[@]}"; do
-            IFS='|' read -r name loc type arch role <<< "$spec"
-
-            if hcloud server describe "$name" >/dev/null 2>&1; then
-              IP=$(hcloud server ip "$name")
-              echo "$name: already exists ($IP) — skipping"
-              echo "- **$name** ($IP): already existed" >> "$GITHUB_STEP_SUMMARY"
-              continue
-            fi
-
-            echo "Creating $name ($type, $loc, $arch, role=$role)..."
-            if [ "$role" = "origin" ]; then
-              origin_cloud_init > "/tmp/cloud-init-${name}.yaml"
-            else
-              edge_cloud_init > "/tmp/cloud-init-${name}.yaml"
-            fi
-
-            hcloud server create \
-              --name "$name" \
-              --type "$type" \
-              --image "ubuntu-24.04" \
-              --location "$loc" \
-              --user-data-from-file "/tmp/cloud-init-${name}.yaml" \
-              --ssh-key "chimney-deploy-key" \
-              --label "service=chimney" \
-              --label "role=$role" \
-              --label "arch=$arch" \
-              --label "location=$loc"
-
-            IP=$(hcloud server ip "$name")
-            echo "Created $name: $IP"
-            echo "- **$name** ($IP): created ✓" >> "$GITHUB_STEP_SUMMARY"
-          done
+          IP=$(hcloud server ip "$SERVER")
+          echo "Created $SERVER: $IP"
+          echo "- **$SERVER** ($IP): created ✓" >> "$GITHUB_STEP_SUMMARY"
 
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Origins self-configure on first boot (~3–5 min). Check: \`cat /var/log/chimney-setup.log\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "Edges: run **bootstrap** once origins are healthy and WG mesh has converged." >> "$GITHUB_STEP_SUMMARY"
+          echo "Self-configures on first boot (~3–5 min). Check: \`cat /var/log/chimney-setup.log\`" >> "$GITHUB_STEP_SUMMARY"
 
-      # ──────────────── BOOTSTRAP ────────────────
-      - name: Bootstrap servers
-        if: inputs.action == 'bootstrap'
-        run: |
-          set -euo pipefail
-
-          SHORT_SHA="${GITHUB_SHA::8}"
-          LDFLAGS="-s -w -X main.version=chimney-${SHORT_SHA}"
-
-          # Build binaries
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
-            -ldflags="$LDFLAGS" -o chimney-linux-arm64 .
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
-            -ldflags="$LDFLAGS" -o chimney-linux-amd64 .
-
-          SCP="scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PreferredAuthentications=publickey -o LogLevel=ERROR -i $SSH_KEY_FILE"
-
-          # Discover origin servers
-          ORIGINS=$(hcloud server list -l "service=chimney,role=origin" -o noheader -o columns=name,ipv4,type 2>/dev/null)
-          # Discover edge servers
-          EDGES=$(hcloud server list -l "service=chimney,role=edge" -o noheader -o columns=name,ipv4,type 2>/dev/null)
-
-          echo "## Bootstrap Summary" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-
-          # ── Bootstrap origins ──
-          while read -r name ip stype; do
-            [ -z "$name" ] && continue
-            [[ "$stype" == cax* ]] && arch="arm64" || arch="amd64"
-
-            echo "=== Bootstrap origin: $name ($ip, $arch) ==="
-
-            $SCP "chimney-linux-${arch}"              "root@${ip}:/tmp/chimney"
-            $SCP deploy/compose.origin.yml    "root@${ip}:/tmp/compose.origin.yml"
-            $SCP deploy/Caddyfile.origin      "root@${ip}:/tmp/Caddyfile.origin"
-            $SCP deploy/setup-origin.sh       "root@${ip}:/tmp/setup-origin.sh"
-            $SCP deploy/bluegreen.sh          "root@${ip}:/tmp/bluegreen.sh"
-            $SCP -r docs                              "root@${ip}:/tmp/docs"
-
-            printf '%s\n%s\n' \
-              '${{ secrets.PUSH_TOKEN }}' \
-              '${{ secrets.WGMESH_SECRET }}' \
-            | ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o LogLevel=ERROR -i "$SSH_KEY_FILE" "root@${ip}" \
-                'read -r GITHUB_TOKEN; read -r WGMESH_SECRET
-                 export GITHUB_TOKEN WGMESH_SECRET
-                 bash /tmp/setup-origin.sh'
-
-            echo "- **$name** ($ip): bootstrapped ✓" >> "$GITHUB_STEP_SUMMARY"
-          done <<< "$ORIGINS"
-
-          # ── Get origin WireGuard IPs ──
-          ORIGIN_WG_IPS=()
-          while read -r name ip stype; do
-            [ -z "$name" ] && continue
-            WG_IP=$(ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-              -o LogLevel=ERROR -i "$SSH_KEY_FILE" "root@${ip}" \
-              "ip -4 addr show wg0 2>/dev/null | awk '/inet /{print \$2}' | cut -d/ -f1" 2>/dev/null || echo "")
-            if [ -n "$WG_IP" ]; then
-              ORIGIN_WG_IPS+=("$WG_IP")
-              echo "$name WireGuard IP: $WG_IP"
-            fi
-          done <<< "$ORIGINS"
-
-          ORIGIN_WG_IP_1="${ORIGIN_WG_IPS[0]:-10.0.0.1}"
-          ORIGIN_WG_IP_2="${ORIGIN_WG_IPS[1]:-${ORIGIN_WG_IP_1}}"
-
-          # ── Bootstrap edges ──
-          while read -r name ip stype; do
-            [ -z "$name" ] && continue
-            [[ "$stype" == cax* ]] && arch="arm64" || arch="amd64"
-
-            echo "=== Bootstrap edge: $name ($ip, $arch) ==="
-
-            $SCP deploy/compose.edge.yml  "root@${ip}:/tmp/compose.edge.yml"
-            $SCP deploy/Caddyfile.edge    "root@${ip}:/tmp/Caddyfile.edge"
-            $SCP deploy/setup-edge.sh     "root@${ip}:/tmp/setup-edge.sh"
-
-            printf '%s\n' '${{ secrets.WGMESH_SECRET }}' \
-            | ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o LogLevel=ERROR -i "$SSH_KEY_FILE" "root@${ip}" \
-                "read -r WGMESH_SECRET
-                 export WGMESH_SECRET
-                 ORIGIN_WG_IP_1='${ORIGIN_WG_IP_1}' \
-                 ORIGIN_WG_IP_2='${ORIGIN_WG_IP_2}' \
-                 bash /tmp/setup-edge.sh"
-
-            echo "- **$name** ($ip): bootstrapped ✓" >> "$GITHUB_STEP_SUMMARY"
-          done <<< "$EDGES"
-
-      # ──────────────── STATUS ────────────────
+      # ──────────────── STATUS (read only) ────────────────
       - name: Status
         if: inputs.action == 'status'
         run: |
-          echo "## Chimney Fleet Status" >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          echo "## Chimney Status" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-          hcloud server list -l "service=chimney" \
+          hcloud server list \
             -o columns=name,status,ipv4,datacenter,labels >> "$GITHUB_STEP_SUMMARY" || true
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
-          hcloud server list -l "service=chimney" \
-            -o columns=name,status,ipv4,datacenter
+          hcloud server list -o columns=name,status,ipv4,datacenter,labels
 
           echo ""
           echo "=== SSH reachability ==="
           while IFS= read -r line; do
-            name=$(echo "$line" | awk '{print $1}')
-            ip=$(echo "$line" | awk '{print $3}')
+            name=$(printf '%s' "$line" | awk '{print $1}')
+            ip=$(printf '%s' "$line" | awk '{print $3}')
             [ -z "$name" ] && continue
-            if ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-               -o ConnectTimeout=5 -o LogLevel=ERROR -i "$SSH_KEY_FILE" \
-               "root@${ip}" "echo ok" 2>/dev/null | grep -q ok; then
+            if ssh -n -o BatchMode=yes -o StrictHostKeyChecking=yes \
+                 -o UserKnownHostsFile="$SSH_KNOWN_HOSTS_FILE" \
+                 -o ConnectTimeout=5 -o LogLevel=ERROR -i "$SSH_KEY_FILE" \
+                 "root@${ip}" "echo ok" 2>/dev/null | grep -q ok; then
               echo "  $name ($ip): SSH ✓"
             else
-              echo "  $name ($ip): SSH FAILED"
+              echo "  $name ($ip): SSH unavailable"
             fi
-          done < <(hcloud server list -l "service=chimney" -o noheader -o columns=name,status,ipv4 2>/dev/null)
+          done < <(hcloud server list -o noheader -o columns=name,status,ipv4 2>/dev/null)
 
       # ──────────────── TEARDOWN ────────────────
       - name: Teardown
         if: inputs.action == 'teardown'
+        env:
+          INPUT_SERVERS: ${{ inputs.servers }}
+          INPUT_CONFIRM_NBG1: ${{ inputs.confirm_nbg1 }}
         run: |
           set -euo pipefail
 
-          # Primary: servers labeled service=chimney (current convention)
-          LABELED=$(hcloud server list -l "service=chimney" -o noheader -o columns=name 2>/dev/null) || true
+          # The fixed list. Nothing outside it can ever be deleted.
+          ALLOWED="chimney-hel1 chimney-fsn1 chimney-ash chimney-nbg1"
 
-          # Secondary: unlabeled stragglers matching chimney-* name pattern.
-          # These survive from provision cycles that predated the labeling
-          # convention and are the root cause of the stale DNS incident
-          # (postmortem 2602211013, action item 7).
-          UNLABELED=$(hcloud server list -o noheader -o columns=name 2>/dev/null \
-            | grep '^chimney-' \
-            | { comm -23 <(sort) <(echo "$LABELED" | sort); } ) || true
+          # Names typed into the input (comma and/or whitespace separated).
+          # Read into an array so the checks and the deletions see the same list.
+          NAMES=()
+          while IFS= read -r n; do
+            [ -n "$n" ] && NAMES+=("$n")
+          done < <(printf '%s\n' "$INPUT_SERVERS" | tr ', \t' '\n' | sed '/^$/d')
 
-          ALL_SERVERS=$(printf '%s\n%s\n' "$LABELED" "$UNLABELED" | grep -v '^$' | sort -u) || true
-
-          if [ -z "$ALL_SERVERS" ]; then
-            echo "No chimney servers found."
-            exit 0
+          if [ "${#NAMES[@]}" -eq 0 ]; then
+            echo "::error::teardown needs server names in the 'servers' input (one of: $ALLOWED)"
+            exit 1
           fi
 
-          if [ -n "$UNLABELED" ]; then
-            echo "WARNING: found unlabeled chimney-* servers (stale from prior provision):"
-            echo "$UNLABELED"
-          fi
+          # Every name must be on the fixed list.
+          for name in "${NAMES[@]}"; do
+            case " $ALLOWED " in
+              *" $name "*) ;;
+              *) echo "::error::'$name' is not on the fixed server list ($ALLOWED)"; exit 1 ;;
+            esac
+          done
 
-          for name in $ALL_SERVERS; do
+          # chimney-nbg1 may be one of the names only when the second input
+          # repeats that name exactly.
+          for name in "${NAMES[@]}"; do
+            if [ "$name" = "chimney-nbg1" ] && [ "$INPUT_CONFIRM_NBG1" != "chimney-nbg1" ]; then
+              echo "::error::refusing chimney-nbg1: type chimney-nbg1 into 'confirm_nbg1' to confirm its deletion"
+              exit 1
+            fi
+          done
+
+          # What the DNS name currently points to (read before deleting anything).
+          # If DNS cannot be read, nothing may be deleted: an empty answer must
+          # not be mistaken for "points nowhere".
+          DNS_IPS=$(dig +short A chimney.beerpub.dev 2>/dev/null || true)
+          DNS_IPS=$(printf '%s' "$DNS_IPS" | tr -s ' \t' '\n' | grep -v '^$' || true)
+          if [ -z "$DNS_IPS" ]; then
+            echo "::error::could not resolve chimney.beerpub.dev — refusing to delete anything without knowing what the DNS name points to"
+            exit 1
+          fi
+          echo "chimney.beerpub.dev resolves to: $(printf '%s' "$DNS_IPS" | tr '\n' ' ')"
+
+          # Refuse any server the DNS name currently points to.
+          for name in "${NAMES[@]}"; do
+            IP=$(hcloud server ip "$name" 2>/dev/null || true)
+            if [ -n "$IP" ] && printf '%s\n' "$DNS_IPS" | grep -qxF "$IP"; then
+              echo "::error::refusing to delete $name: chimney.beerpub.dev currently points to its address $IP"
+              exit 1
+            fi
+          done
+
+          # Everything checked — delete exactly the typed names.
+          for name in "${NAMES[@]}"; do
             echo "Deleting $name..."
             hcloud server delete "$name"
           done
-
-          hcloud ssh-key delete "chimney-deploy-key" 2>/dev/null || true
-          echo "All chimney servers removed."
+          echo "Deleted: ${NAMES[*]}."
+          echo "The SSH key is left in place; delete it by hand if it is no longer needed."
 
       - name: Cleanup SSH key
         if: always()
-        run: rm -f ~/.ssh/chimney ~/.ssh/chimney.pub || true
+        run: rm -f ~/.ssh/chimney ~/.ssh/chimney.pub ~/.ssh/known_hosts || true
