@@ -158,7 +158,9 @@ jobs:
               out=$(curl -s --max-time 15 -w $'\n%{http_code}' "$url" 2>/dev/null) || out=$'\n000'
               code=$(printf '%s' "$out" | tail -n1)
               body=$(printf '%s' "$out" | sed '$d')
-              if [ "$code" = "200" ] && printf '%s' "$body" | grep -qF -- "$expect"; then
+              # No pipe into grep -q: it stops at the first match, and with pipefail the
+              # broken pipe turns a match in a long page into a failure.
+              if [ "$code" = "200" ] && [[ "$body" == *"$expect"* ]]; then
                 echo "  PASS: $desc"
                 echo "- :white_check_mark: $desc" >> "$GITHUB_STEP_SUMMARY"
                 PASS=$((PASS+1))
@@ -186,7 +188,7 @@ jobs:
             GH_OUT=$(curl -s --max-time 15 -w $'\n%{http_code}' "$GH_URL" 2>/dev/null) || GH_OUT=$'\n000'
             GH_CODE=$(printf '%s' "$GH_OUT" | tail -n1)
             GH_BODY=$(printf '%s' "$GH_OUT" | sed '$d')
-            if [ "$GH_CODE" = "200" ] && printf '%s' "$GH_BODY" | grep -qF '"number"'; then
+            if [ "$GH_CODE" = "200" ] && [[ "$GH_BODY" == *'"number"'* ]]; then
               GH_OK=1
               break
             fi
