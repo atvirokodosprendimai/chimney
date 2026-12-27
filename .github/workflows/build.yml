@@ -88,6 +88,29 @@ jobs:
             "$CADDY" \
             caddy validate --config /etc/caddy/Caddyfile
 
+  renovate-check:
+    name: Renovate settings do what they say
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod # its toolchain line
+          cache: true
+
+      - name: Run Renovate against out of date copies
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: go test -tags renovate -count=1 -v ./renovatetest/
+
   image-check:
     name: Image builds and answers
     if: github.event_name == 'pull_request'

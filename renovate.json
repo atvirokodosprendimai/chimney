@@ -4,6 +4,10 @@
   "extends": [
     "security:only-security-updates"
   ],
+  "dependencyDashboard": {
+    "enabled": true,
+    "autoclose": true
+  },
   "postUpdateOptions": [
     "gomodTidy"
   ],
@@ -17,7 +21,7 @@
   },
   "packageRules": [
     {
-      "description": "Go itself: patch releases carry the fixes for its standard library, which no vulnerability feed here covers. Enabled without an update type on purpose: Renovate drops a disabled dependency before it knows the type",
+      "description": "Go itself: patch releases, also before a vulnerability list names the fix. Enabled without an update type on purpose: Renovate drops a disabled dependency before it knows the type",
       "matchManagers": [
         "gomod"
       ],
